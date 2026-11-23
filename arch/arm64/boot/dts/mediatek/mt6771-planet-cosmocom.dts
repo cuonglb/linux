@@ -934,4 +934,6 @@
 
 #include "pennyos-cpufreq.dtsi"
 
+#include "pennyos-modem.dtsi"
+
 #include "mt6771-mtk-lk-compat.dtsi"

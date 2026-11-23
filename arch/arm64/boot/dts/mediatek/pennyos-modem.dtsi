@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * MT6771 internal 4G/C2K modem HIF (CLDMA + CCIF) nodes for the out-of-tree
+ * ECCCI driver stack (kernel/eccci/).
+ *
+ * Clocks map to mainline <&infracfg ...> MT8183/MT6771 bindings.
+ * Reserved-memory regions for the modem (mblock-10/11/12-ccci) are appended
+ * dynamically by MediaTek LK at boot; do NOT add static /reserved-memory
+ * children here.
+ */
+#include <dt-bindings/clock/mt8183-clk.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	soc {
+		mdcldmamisc@1021c800 {
+			compatible = "mediatek,mdcldmamisc";
+			reg = <0 0x1021c800 0 0x1000>;
+		};
+
+		infra_md_cfg@1021d000 {
+			compatible = "mediatek,infra_md_cfg";
+			reg = <0 0x1021d000 0 0x1000>;
+		};
+
+		mdcldma: mdcldma@10014000 {
+			compatible = "mediatek,mdcldma";
+			reg = <0 0x10014000 0 0x1000>, /* AP_CLDMA_AO */
+			      <0 0x1021b000 0 0x1000>, /* AP_CLDMA_PDN */
+			      <0 0x10209000 0 0x1000>, /* AP_CCIF_BASE */
+			      <0 0x1020a000 0 0x1000>; /* MD_CCIF_BASE */
+			interrupts = <GIC_SPI 173 IRQ_TYPE_LEVEL_HIGH>, /* CLDMA */
+				     <GIC_SPI 151 IRQ_TYPE_LEVEL_LOW>,  /* CCIF0 */
+				     <GIC_SPI 152 IRQ_TYPE_LEVEL_LOW>,  /* CCIF1 */
+				     <GIC_SPI 283 IRQ_TYPE_EDGE_FALLING>; /* MD WDT */
+			mediatek,md_id = <0>;
+			mediatek,cldma_capability = <6>;
+			clocks = <&infracfg CLK_INFRA_CLDMA_BCLK>,
+				 <&infracfg CLK_INFRA_CCIF_AP>,
+				 <&infracfg CLK_INFRA_CCIF_MD>,
+				 <&infracfg CLK_INFRA_CCIF1_AP>,
+				 <&infracfg CLK_INFRA_CCIF1_MD>,
+				 <&infracfg CLK_INFRA_CCIF2_AP>,
+				 <&infracfg CLK_INFRA_CCIF2_MD>;
+			clock-names = "infra-cldma-bclk",
+				      "infra-ccif-ap",
+				      "infra-ccif-md",
+				      "infra-ccif1-ap",
+				      "infra-ccif1-md",
+				      "infra-ccif2-ap",
+				      "infra-ccif2-md";
+		};
+	};
+};
