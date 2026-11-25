@@ -936,4 +936,6 @@
 
 #include "pennyos-modem.dtsi"
 
+#include "pennyos-vibrator.dtsi"
+
 #include "mt6771-mtk-lk-compat.dtsi"

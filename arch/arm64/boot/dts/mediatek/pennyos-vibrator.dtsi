@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
+/*
+ * Vibrator motor on the MT6358 VIBR LDO (ldo_vibr -> mt6358_vibr_reg).
+ * Stock firmware drives VIBR at 2.8V (VOSEL 9). Using mainline regulator-haptic
+ * exposes standard Linux EV_FF (FF_RUMBLE) haptics with safe bounds (1.2V..2.8V).
+ */
+
+/ {
+	vibrator {
+		compatible = "regulator-haptic";
+		haptic-supply = <&mt6358_vibr_reg>;
+		min-microvolt = <1200000>;
+		max-microvolt = <2800000>;
+	};
+};
+
+&mt6358_vibr_reg {
+	regulator-min-microvolt = <1200000>;
+	regulator-max-microvolt = <2800000>;
+};
