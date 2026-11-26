@@ -177,7 +177,7 @@ static s64 cosmo_fg_ocv_charge(struct cosmo_fg *fg, int ocv_uv)
 
 static void cosmo_fg_update(struct cosmo_fg *fg)
 {
-	s64 full = fg->bat->charge_full_design_uah, target, diff;
+	s64 full = fg->bat->charge_full_design_uah, target;
 	int ua, uah, mv, online, chg_status, capacity, status, ret;
 	bool changed;
 
@@ -219,11 +219,6 @@ static void cosmo_fg_update(struct cosmo_fg *fg)
 			else
 				fg->charge_uah += div_s64(target - fg->charge_uah, FG_PULL_SLOW);
 		}
-
-		/* If Coulomb counter drifts from OCV target by > 16%, pull towards target */
-		diff = target - fg->charge_uah;
-		if (diff > div_s64(full, 6) || diff < -div_s64(full, 6))
-			fg->charge_uah += div_s64(diff, 4);
 	}
 	fg->car_uah = uah;
 	fg->charge_uah = clamp_t(s64, fg->charge_uah, 0, full);
