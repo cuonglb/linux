@@ -700,6 +700,16 @@
 	regulator-always-on;
 };
 
+&mfg_async {
+	domain-supply = <&mt6358_vsram_gpu_reg>;
+};
+
+&mfg {
+	domain-supply = <&mt6358_vgpu_reg>;
+	clocks = <&topckgen CLK_TOP_MUX_MFG>;
+	clock-names = "mfg";
+};
+
 &ssusb {
 	pinctrl-names = "default";
 	pinctrl-0 = <&usb_default_pins>;

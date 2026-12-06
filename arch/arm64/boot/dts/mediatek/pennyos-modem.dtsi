@@ -49,6 +49,10 @@
 				      "infra-ccif1-md",
 				      "infra-ccif2-ap",
 				      "infra-ccif2-md";
+			io-channels = <&auxadc 0>, <&auxadc 1>, <&auxadc 2>;
+			io-channel-names = "ADC_RFTMP",
+					   "ADC_APTMP",
+					   "ADC_FDD_Rf_Params_Dynamic_Custom";
 		};
 	};
 };

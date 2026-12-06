@@ -455,11 +455,15 @@ static int __maybe_unused gpio_keyboard_resume(struct device *dev)
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	struct gpio_keyboard *gkb = platform_get_drvdata(pdev);
+	struct input_dev *input = gkb->input_dev;
 
 	if (device_may_wakeup(&pdev->dev))
 		gpio_keyboard_wakeup_dis(gkb);
 
-	gpio_keyboard_start(gkb->input_dev);
+	mutex_lock(&input->mutex);
+	if (input_device_enabled(input))
+		gpio_keyboard_start(input);
+	mutex_unlock(&input->mutex);
 
 	return 0;
 }

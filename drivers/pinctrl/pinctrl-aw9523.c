@@ -14,6 +14,7 @@
 #include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
@@ -1091,10 +1092,136 @@ static const struct of_device_id of_aw9523_i2c_match[] = {
 };
 MODULE_DEVICE_TABLE(of, of_aw9523_i2c_match);
 
+static int aw9523_suspend_late(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct aw9523 *awi = i2c_get_clientdata(client);
+
+	if (client->irq)
+		disable_irq(client->irq);
+
+	mutex_lock(&awi->i2c_lock);
+	regcache_cache_only(awi->regmap, true);
+	mutex_unlock(&awi->i2c_lock);
+
+	return 0;
+}
+
+static int aw9523_resume_early(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct aw9523 *awi = i2c_get_clientdata(client);
+	unsigned int port_mode0 = U8_MAX, port_mode1 = U8_MAX, gcr = 0;
+	unsigned int out0 = U8_MAX, out1 = U8_MAX;
+	unsigned int conf0 = U8_MAX, conf1 = U8_MAX;
+	unsigned int chip_id = 0, in0 = 0, in1 = 0;
+	int ret;
+
+	gpiod_set_value_cansleep(awi->reset_gpio, 1);
+
+	if (awi->irq)
+		mutex_lock(&awi->irq->lock);
+	mutex_lock(&awi->i2c_lock);
+
+	/*
+	 * Read all cached core port registers while cache_only is active so
+	 * REGCACHE_FLAT zero-defaults cannot cause regcache_sync() to skip them.
+	 */
+	regmap_read(awi->regmap, AW9523_REG_PORT_MODE(0), &port_mode0);
+	regmap_read(awi->regmap, AW9523_REG_PORT_MODE(AW9523_PINS_PER_PORT), &port_mode1);
+	regmap_read(awi->regmap, AW9523_REG_GCR, &gcr);
+	regmap_read(awi->regmap, AW9523_REG_OUT_STATE(0), &out0);
+	regmap_read(awi->regmap, AW9523_REG_OUT_STATE(AW9523_PINS_PER_PORT), &out1);
+	regmap_read(awi->regmap, AW9523_REG_CONF_STATE(0), &conf0);
+	regmap_read(awi->regmap, AW9523_REG_CONF_STATE(AW9523_PINS_PER_PORT), &conf1);
+
+	regcache_cache_only(awi->regmap, false);
+	regcache_cache_bypass(awi->regmap, true);
+
+	ret = regmap_read(awi->regmap, AW9523_REG_CHIPID, &chip_id);
+	if (ret || chip_id != AW9523_VAL_EXPECTED_CHIPID) {
+		dev_warn(awi->dev, "CHIPID check on resume failed (ret=%d, id=0x%x); resetting\n",
+			 ret, chip_id);
+		ret = aw9523_drive_reset_gpio(awi);
+		if (ret) {
+			regcache_cache_bypass(awi->regmap, false);
+			goto out_unlock;
+		}
+	}
+
+	/*
+	 * Explicitly restore PORT_MODE (0x12/0x13) and GCR (0x11) first, then
+	 * OUT_STATE (0x02/0x03), CONF_STATE (0x04/0x05), and INTR_DIS (0x06/0x07)
+	 * with cache bypass enabled so all hardware registers are programmed
+	 * unconditionally even if cached values equal REGCACHE_FLAT defaults.
+	 */
+	ret = regmap_write(awi->regmap, AW9523_REG_PORT_MODE(0), port_mode0);
+	if (!ret)
+		ret = regmap_write(awi->regmap,
+				   AW9523_REG_PORT_MODE(AW9523_PINS_PER_PORT),
+				   port_mode1);
+	if (!ret)
+		ret = regmap_write(awi->regmap, AW9523_REG_GCR, gcr);
+	if (!ret)
+		ret = regmap_write(awi->regmap, AW9523_REG_OUT_STATE(0), out0);
+	if (!ret)
+		ret = regmap_write(awi->regmap,
+				   AW9523_REG_OUT_STATE(AW9523_PINS_PER_PORT),
+				   out1);
+	if (!ret)
+		ret = regmap_write(awi->regmap, AW9523_REG_CONF_STATE(0), conf0);
+	if (!ret)
+		ret = regmap_write(awi->regmap,
+				   AW9523_REG_CONF_STATE(AW9523_PINS_PER_PORT),
+				   conf1);
+	if (!ret && awi->irq) {
+		ret = regmap_write(awi->regmap, AW9523_REG_INTR_DIS(0),
+				   awi->irq->intr_dis & U8_MAX);
+		if (!ret)
+			ret = regmap_write(awi->regmap,
+					   AW9523_REG_INTR_DIS(AW9523_PINS_PER_PORT),
+					   awi->irq->intr_dis >> AW9523_PINS_PER_PORT);
+	}
+
+	regcache_cache_bypass(awi->regmap, false);
+	if (ret)
+		goto out_unlock;
+
+	regcache_mark_dirty(awi->regmap);
+	ret = regcache_sync(awi->regmap);
+	if (ret)
+		goto out_unlock;
+
+	/* Clear any latched level-low interrupts by reading both IN_STATE ports */
+	ret = regmap_read(awi->regmap, AW9523_REG_IN_STATE(0), &in0);
+	if (!ret)
+		ret = regmap_read(awi->regmap,
+				  AW9523_REG_IN_STATE(AW9523_PINS_PER_PORT), &in1);
+	if (!ret && awi->irq)
+		awi->irq->cached_gpio = ((u16)(in1 & U8_MAX) << 8) | (in0 & U8_MAX);
+
+out_unlock:
+	mutex_unlock(&awi->i2c_lock);
+	if (awi->irq)
+		mutex_unlock(&awi->irq->lock);
+
+	if (client->irq)
+		enable_irq(client->irq);
+
+	if (ret)
+		dev_err(awi->dev, "Failed to restore AW9523 on resume: %d\n", ret);
+	return ret;
+}
+
+static const struct dev_pm_ops aw9523_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(aw9523_suspend_late, aw9523_resume_early)
+};
+
 static struct i2c_driver aw9523_driver = {
 	.driver = {
 		.name = "aw9523-pinctrl",
 		.of_match_table = of_aw9523_i2c_match,
+		.pm = pm_sleep_ptr(&aw9523_pm_ops),
 	},
 	.probe = aw9523_probe,
 	.remove = aw9523_remove,
