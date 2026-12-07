@@ -16,6 +16,8 @@
 	 */
 	compatible = "planet,cosmocom-ssd2092";
 	reset-gpios = <&pio 45 GPIO_ACTIVE_LOW>;
+	vpos-supply = <&mt6370_dsv_vpos>;
+	vneg-supply = <&mt6370_dsv_vneg>;
 };
 
 /*

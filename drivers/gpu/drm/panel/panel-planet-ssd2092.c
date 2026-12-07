@@ -8,7 +8,8 @@
  * panel-simple entry for the same panel this does not depend on the bootloader's
  * setup, so the panel can be powered down and brought back.
  *
- * The display bias rails (MT6370 DSV) are left alone for now; they stay on.
+ * The display bias rails (MT6370 DSV) are enabled before reset in prepare() and
+ * disabled after reset in unprepare().
  */
 
 #include <linux/backlight.h>
@@ -17,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
+#include <linux/regulator/consumer.h>
 
 #include <video/mipi_display.h>
 
@@ -36,6 +38,8 @@ struct ssd2092 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct gpio_desc *reset;
+	struct regulator *vpos;
+	struct regulator *vneg;
 	enum drm_panel_orientation orientation;
 	bool prepared;
 };
@@ -264,6 +268,44 @@ static void ssd2092_reset(struct ssd2092 *ctx)
 	msleep(20);
 }
 
+static int ssd2092_power_on(struct ssd2092 *ctx)
+{
+	int ret;
+
+	if (ctx->vpos) {
+		ret = regulator_enable(ctx->vpos);
+		if (ret) {
+			dev_err(&ctx->dsi->dev, "failed to enable vpos: %d\n", ret);
+			return ret;
+		}
+		usleep_range(2000, 3000);
+	}
+
+	if (ctx->vneg) {
+		ret = regulator_enable(ctx->vneg);
+		if (ret) {
+			dev_err(&ctx->dsi->dev, "failed to enable vneg: %d\n", ret);
+			if (ctx->vpos)
+				regulator_disable(ctx->vpos);
+			return ret;
+		}
+		msleep(5);
+	}
+
+	return 0;
+}
+
+static void ssd2092_power_off(struct ssd2092 *ctx)
+{
+	if (ctx->vneg) {
+		regulator_disable(ctx->vneg);
+		usleep_range(1000, 2000);
+	}
+
+	if (ctx->vpos)
+		regulator_disable(ctx->vpos);
+}
+
 static int ssd2092_prepare(struct drm_panel *panel)
 {
 	struct ssd2092 *ctx = to_ssd2092(panel);
@@ -273,6 +315,10 @@ static int ssd2092_prepare(struct drm_panel *panel)
 
 	if (ctx->prepared)
 		return 0;
+
+	ret = ssd2092_power_on(ctx);
+	if (ret)
+		return ret;
 
 	ssd2092_reset(ctx);
 
@@ -306,6 +352,7 @@ static int ssd2092_prepare(struct drm_panel *panel)
 
 fail:
 	gpiod_set_value_cansleep(ctx->reset, 1);
+	ssd2092_power_off(ctx);
 	return ret;
 }
 
@@ -324,6 +371,7 @@ static int ssd2092_unprepare(struct drm_panel *panel)
 	ssd2092_write(ctx, MIPI_DCS_ENTER_SLEEP_MODE, NULL, 0);
 	msleep(130);
 	gpiod_set_value_cansleep(ctx->reset, 1);
+	ssd2092_power_off(ctx);
 
 	ctx->prepared = false;
 	return 0;
@@ -395,6 +443,22 @@ static int ssd2092_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->reset))
 		return dev_err_probe(dev, PTR_ERR(ctx->reset), "no reset GPIO\n");
 	gpiod_direction_output(ctx->reset, 0);
+
+	ctx->vpos = devm_regulator_get_optional(dev, "vpos");
+	if (IS_ERR(ctx->vpos)) {
+		if (PTR_ERR(ctx->vpos) == -ENODEV)
+			ctx->vpos = NULL;
+		else
+			return dev_err_probe(dev, PTR_ERR(ctx->vpos), "no vpos supply\n");
+	}
+
+	ctx->vneg = devm_regulator_get_optional(dev, "vneg");
+	if (IS_ERR(ctx->vneg)) {
+		if (PTR_ERR(ctx->vneg) == -ENODEV)
+			ctx->vneg = NULL;
+		else
+			return dev_err_probe(dev, PTR_ERR(ctx->vneg), "no vneg supply\n");
+	}
 
 	ret = of_drm_get_panel_orientation(dev->of_node, &ctx->orientation);
 	if (ret)
