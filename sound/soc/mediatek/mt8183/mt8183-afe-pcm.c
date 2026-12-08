@@ -876,9 +876,19 @@ static int mt8183_afe_runtime_suspend(struct device *dev)
 	regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
 	regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CLR, 0xffff, 0xffff);
 
+	/*
+	 * The audiosys clock gates (AUDIO_TOP_CON0/1) are written through
+	 * this same syscon regmap. Gate them before the regmap goes
+	 * cache-only, or the writes are dropped and the gates keep their
+	 * old state.
+	 */
+	ret = mt8183_afe_disable_clock(afe);
+
 	/* cache only */
 	regcache_cache_only(afe->regmap, true);
 	regcache_mark_dirty(afe->regmap);
+
+	return ret;
 
 skip_regmap:
 	return mt8183_afe_disable_clock(afe);
@@ -890,14 +900,20 @@ static int mt8183_afe_runtime_resume(struct device *dev)
 	struct mt8183_afe_private *afe_priv = afe->platform_priv;
 	int ret;
 
+	/* clock gates share the regmap: leave cache-only mode first */
+	if (afe->regmap && !afe_priv->pm_runtime_bypass_reg_ctl)
+		regcache_cache_only(afe->regmap, false);
+
 	ret = mt8183_afe_enable_clock(afe);
-	if (ret)
+	if (ret) {
+		if (afe->regmap && !afe_priv->pm_runtime_bypass_reg_ctl)
+			regcache_cache_only(afe->regmap, true);
 		return ret;
+	}
 
 	if (!afe->regmap || afe_priv->pm_runtime_bypass_reg_ctl)
 		goto skip_regmap;
 
-	regcache_cache_only(afe->regmap, false);
 	regcache_sync(afe->regmap);
 
 	/* enable audio sys DCM for power saving */
