@@ -1,25 +1,58 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR MIT)
 /*
- * Sound card: SoC audio front end + MT6358 codec (kernel/drivers/cosmo-sound.c).
+ * Sound card: SoC audio front end + MT6358 codec + AW8738 speaker amps +
+ * MT6358 ACCDET jack detection (sound/soc/mediatek/mt8183/cosmo-sound.c).
  *
  * GPIO136..143 are the two-way digital audio link to the PMIC (same pins as the
  * MT8183 boards; vendor worksheet lists them as the "PMIC audio bus").
  *
- * Speaker amplifier enables and headphone switches, from the vendor device tree
- * (extamp GPIO153, extamp2 GPIO111, headphone_en GPIO108, headphone_cs GPIO107);
- * all off/low at start, as on Android when nothing is playing.
+ * Speaker amplifiers (GPIO153, GPIO111) are bound via mainline aw8738 with
+ * awinic,mode = <3> and fed from the MT6358 headphone buffers (stock
+ * MTK_AUDIO_SPEAKER_PATH = int_hp_buf). Headphone switches GPIO108/GPIO107 stay
+ * low at start, as on Android when nothing is playing.
  */
 #include <dt-bindings/gpio/gpio.h>
 / {
+	speaker_amp1: audio-amplifier-1 {
+		compatible = "awinic,aw8738";
+		mode-gpios = <&pio 153 GPIO_ACTIVE_HIGH>;
+		awinic,mode = <3>;
+		sound-name-prefix = "Amp1";
+	};
+
+	speaker_amp2: audio-amplifier-2 {
+		compatible = "awinic,aw8738";
+		mode-gpios = <&pio 111 GPIO_ACTIVE_HIGH>;
+		awinic,mode = <3>;
+		sound-name-prefix = "Amp2";
+	};
+
 	cosmo-sound {
 		compatible = "planet,cosmo-sound";
 		mediatek,platform = <&afe>;
+		mediatek,accdet = <&mt6358_accdet>;
+		audio-routing =
+			"Amp1 IN", "Headphone L Ext Spk Amp",
+			"Amp2 IN", "Headphone R Ext Spk Amp",
+			"Speakers", "Amp1 OUT",
+			"Speakers", "Amp2 OUT",
+			"Headphone", "Headphone L",
+			"Headphone", "Headphone R",
+			"Earpiece", "Receiver",
+			"AIN0", "Built-in Mic",
+			"AIN1", "Headset Mic",
+			"AIN2", "Secondary Mic";
+		audio-aux-devs = <&speaker_amp1>, <&speaker_amp2>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&cosmo_aud_pins>;
-		ext-amp-gpios = <&pio 153 GPIO_ACTIVE_HIGH>;
-		ext-amp2-gpios = <&pio 111 GPIO_ACTIVE_HIGH>;
 		hp-en-gpios = <&pio 108 GPIO_ACTIVE_HIGH>;
 		hp-cs-gpios = <&pio 107 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&pmic {
+	mt6358_accdet: accdet {
+		compatible = "mediatek,mt6358-accdet";
 	};
 };
 

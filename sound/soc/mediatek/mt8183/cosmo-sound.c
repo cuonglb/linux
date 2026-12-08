@@ -1,30 +1,55 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Sound card for the Planet Cosmo Communicator: the SoC audio front end
- * (mt8183-afe-pcm, the MT6771 has the same block) wired to the MT6358 codec.
+ * (mt8183-afe-pcm, the MT6771 has the same block) wired to the MT6358 codec,
+ * two mainline aw8738 pulse-mode speaker amplifiers, and MT6358 ACCDET jack
+ * detection.
  *
- * Only the codec path is described: one playback and one capture PCM. Bluetooth
- * audio is not connected.
- *
- * The codec's analogue outputs reach the speakers and the headphone jack through
- * external amplifiers and switches that are each controlled by one GPIO (vendor
- * device tree: extamp, extamp2, headphone_en, headphone_cs). There is no RT5509
- * on this phone, whatever the vendor kernel config suggests.
- *
- * Speakers: codec line out L into two amplifiers, enabled by extamp and extamp2.
- * The codec's "LoudSPK Playback" headphone mux setting is what powers line out
- * fully (charge pump and regulators); the plain "LOL Mux" path does not. The
- * amplifiers pick their mode from the number of rising edges on the enable pin;
- * Planet's kernel (Ext_Speaker_Amp_Change) sends 3 and waits 25 ms, as does the
- * "Speakers" widget here. The headphone GPIOs are still plain mixer switches.
- * Modelled on mt8183-mt6358-ts3a227-max98357.c.
+ * Speakers are driven from the MT6358 headphone buffers (HPL/HPR Mux =
+ * "Audio Playback") via Amp1/Amp2 (GPIO153, GPIO111 managed by aw8738).
+ * Earpiece (MT6358 Receiver) and Secondary Mic (AIN2) are routed for VoIP
+ * or future userspace VoLTE calls; headphone GPIO108/107 stay available as
+ * mixer switches.
  */
-#include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <sound/jack.h>
+#include <sound/pcm_params.h>
 #include <sound/soc.h>
+
+#include "../../codecs/mt6358-accdet.h"
+
+static int cosmo_playback_startup(struct snd_pcm_substream *substream)
+{
+	static const unsigned int rates[] = { 48000 };
+	static const struct snd_pcm_hw_constraint_list constraints_rates = {
+		.count = ARRAY_SIZE(rates),
+		.list = rates,
+	};
+	static const unsigned int channels[] = { 2 };
+	static const struct snd_pcm_hw_constraint_list constraints_channels = {
+		.count = ARRAY_SIZE(channels),
+		.list = channels,
+	};
+	struct snd_pcm_runtime *runtime = substream->runtime;
+
+	snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
+				   &constraints_rates);
+	runtime->hw.channels_max = 2;
+	snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_CHANNELS,
+				   &constraints_channels);
+	runtime->hw.formats = SNDRV_PCM_FMTBIT_S16_LE;
+	snd_pcm_hw_constraint_msbits(runtime, 0, 16, 16);
+
+	return 0;
+}
+
+static const struct snd_soc_ops cosmo_playback_ops = {
+	.startup = cosmo_playback_startup,
+};
 
 SND_SOC_DAILINK_DEFS(playback1,
 	DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
@@ -50,6 +75,7 @@ static struct snd_soc_dai_link cosmo_sound_dai_links[] = {
 			    SND_SOC_DPCM_TRIGGER_PRE},
 		.dynamic = 1,
 		.playback_only = 1,
+		.ops = &cosmo_playback_ops,
 		SND_SOC_DAILINK_REG(playback1),
 	},
 	{
@@ -70,15 +96,17 @@ static struct snd_soc_dai_link cosmo_sound_dai_links[] = {
 	},
 };
 
-enum { COSMO_GPIO_EXTAMP, COSMO_GPIO_EXTAMP2, COSMO_GPIO_HP_EN, COSMO_GPIO_HP_CS, COSMO_GPIO_NUM };
+enum { COSMO_GPIO_HP_EN, COSMO_GPIO_HP_CS, COSMO_GPIO_NUM };
 
 static const char * const cosmo_gpio_names[COSMO_GPIO_NUM] = {
-	"ext-amp", "ext-amp2", "hp-en", "hp-cs",
+	"hp-en", "hp-cs",
 };
 
 struct cosmo_sound_priv {
 	struct gpio_desc *gpio[COSMO_GPIO_NUM];
 	bool on[COSMO_GPIO_NUM];
+	struct snd_soc_component *accdet;
+	struct snd_soc_jack hp_jack;
 };
 
 static int cosmo_gpio_get(struct snd_kcontrol *kcontrol,
@@ -111,66 +139,48 @@ static int cosmo_gpio_put(struct snd_kcontrol *kcontrol,
 	  .info = snd_ctl_boolean_mono_info, .get = cosmo_gpio_get, \
 	  .put = cosmo_gpio_put, .private_value = xindex }
 
-/* vendor amplifier mode, as rising edges on the enable pins */
-#define COSMO_SPK_AMP_MODE	3
-#define COSMO_SPK_WARM_UP_MS	25
-
-static void cosmo_spk_amps_pulse(struct cosmo_sound_priv *priv, int edges)
-{
-	unsigned long flags;
-	int i;
-
-	/* the amplifiers count edges; a long gap from an interrupt reads as "off" */
-	local_irq_save(flags);
-	for (i = 0; i < edges; i++) {
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP], 0);
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP2], 0);
-		udelay(2);
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP], 1);
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP2], 1);
-		udelay(2);
-	}
-	local_irq_restore(flags);
-}
-
-static int cosmo_spk_event(struct snd_soc_dapm_widget *w,
-			   struct snd_kcontrol *kcontrol, int event)
-{
-	struct snd_soc_card *card = w->dapm->card;
-	struct cosmo_sound_priv *priv = snd_soc_card_get_drvdata(card);
-
-	switch (event) {
-	case SND_SOC_DAPM_POST_PMU:
-		/* off long enough to forget the previous mode, then select it */
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP], 0);
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP2], 0);
-		usleep_range(1000, 2000);
-		cosmo_spk_amps_pulse(priv, COSMO_SPK_AMP_MODE);
-		msleep(COSMO_SPK_WARM_UP_MS);
-		break;
-	case SND_SOC_DAPM_PRE_PMD:
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP], 0);
-		gpiod_set_value(priv->gpio[COSMO_GPIO_EXTAMP2], 0);
-		udelay(500);
-		break;
-	}
-	return 0;
-}
-
 static const struct snd_soc_dapm_widget cosmo_sound_widgets[] = {
-	SND_SOC_DAPM_SPK("Speakers", cosmo_spk_event),
-};
-
-static const struct snd_soc_dapm_route cosmo_sound_routes[] = {
-	/* line out L, powered through the codec's HPL Mux "LoudSPK Playback" */
-	{ "Speakers", NULL, "LINEOUT L HSSPK" },
+	SND_SOC_DAPM_SPK("Speakers", NULL),
+	SND_SOC_DAPM_HP("Headphone", NULL),
+	SND_SOC_DAPM_SPK("Earpiece", NULL),
+	SND_SOC_DAPM_MIC("Built-in Mic", NULL),
+	SND_SOC_DAPM_MIC("Headset Mic", NULL),
+	SND_SOC_DAPM_MIC("Secondary Mic", NULL),
 };
 
 static const struct snd_kcontrol_new cosmo_sound_controls[] = {
 	SOC_DAPM_PIN_SWITCH("Speakers"),
+	SOC_DAPM_PIN_SWITCH("Headphone"),
+	SOC_DAPM_PIN_SWITCH("Earpiece"),
+	SOC_DAPM_PIN_SWITCH("Built-in Mic"),
+	SOC_DAPM_PIN_SWITCH("Headset Mic"),
+	SOC_DAPM_PIN_SWITCH("Secondary Mic"),
 	COSMO_GPIO_SWITCH("Headphone Enable Switch", COSMO_GPIO_HP_EN),
 	COSMO_GPIO_SWITCH("Headphone Select Switch", COSMO_GPIO_HP_CS),
 };
+
+static struct snd_soc_jack_pin cosmo_jack_pins[] = {
+	{ .pin = "Headphone",	.mask = SND_JACK_HEADPHONE },
+	{ .pin = "Headset Mic",	.mask = SND_JACK_MICROPHONE },
+};
+
+static int cosmo_late_probe(struct snd_soc_card *card)
+{
+	struct cosmo_sound_priv *priv = snd_soc_card_get_drvdata(card);
+	int ret;
+
+	if (!priv->accdet)
+		return 0;
+
+	ret = snd_soc_card_jack_new_pins(card, "Headset Jack", SND_JACK_HEADSET,
+					 &priv->hp_jack, cosmo_jack_pins,
+					 ARRAY_SIZE(cosmo_jack_pins));
+	if (ret)
+		return dev_err_probe(card->dev, ret,
+				     "Headset Jack create failed\n");
+
+	return mt6358_accdet_enable_jack_detect(priv->accdet, &priv->hp_jack);
+}
 
 static struct snd_soc_card cosmo_sound_card = {
 	.name = "cosmo",
@@ -179,11 +189,34 @@ static struct snd_soc_card cosmo_sound_card = {
 	.num_controls = ARRAY_SIZE(cosmo_sound_controls),
 	.dapm_widgets = cosmo_sound_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(cosmo_sound_widgets),
-	.dapm_routes = cosmo_sound_routes,
-	.num_dapm_routes = ARRAY_SIZE(cosmo_sound_routes),
 	.dai_link = cosmo_sound_dai_links,
 	.num_links = ARRAY_SIZE(cosmo_sound_dai_links),
+	.fully_routed = true,
+	.late_probe = cosmo_late_probe,
 };
+
+static int cosmo_get_accdet(struct device *dev, struct cosmo_sound_priv *priv)
+{
+	struct device_node *np;
+	struct platform_device *accdet_pdev;
+
+	priv->accdet = NULL;
+	np = of_parse_phandle(dev->of_node, "mediatek,accdet", 0);
+	if (!np)
+		return 0;
+
+	accdet_pdev = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!accdet_pdev)
+		return -EPROBE_DEFER;
+
+	priv->accdet = snd_soc_lookup_component(&accdet_pdev->dev, NULL);
+	put_device(&accdet_pdev->dev);
+	if (!priv->accdet)
+		return dev_err_probe(dev, -EPROBE_DEFER,
+				     "waiting for the ACCDET component\n");
+	return 0;
+}
 
 static int cosmo_sound_probe(struct platform_device *pdev)
 {
@@ -196,6 +229,7 @@ static int cosmo_sound_probe(struct platform_device *pdev)
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+
 	for (i = 0; i < COSMO_GPIO_NUM; i++) {
 		priv->gpio[i] = devm_gpiod_get_optional(&pdev->dev,
 							cosmo_gpio_names[i],
@@ -204,20 +238,36 @@ static int cosmo_sound_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, PTR_ERR(priv->gpio[i]),
 					     "%s gpio\n", cosmo_gpio_names[i]);
 	}
-	snd_soc_card_set_drvdata(&cosmo_sound_card, priv);
 
 	platform_node = of_parse_phandle(pdev->dev.of_node,
 					 "mediatek,platform", 0);
-	if (!platform_node) {
-		dev_err(&pdev->dev, "Property 'mediatek,platform' missing or invalid\n");
-		return -EINVAL;
-	}
+	if (!platform_node)
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "property 'mediatek,platform' missing\n");
 
 	card->dev = &pdev->dev;
+	snd_soc_card_set_drvdata(card, priv);
+
+	ret = cosmo_get_accdet(&pdev->dev, priv);
+	if (ret)
+		goto out;
+
 	for_each_card_prelinks(card, i, dai_link)
 		dai_link->platforms->of_node = platform_node;
 
+	ret = snd_soc_of_parse_audio_routing(card, "audio-routing");
+	if (ret)
+		goto out;
+
+	ret = snd_soc_of_parse_aux_devs(card, "audio-aux-devs");
+	if (ret)
+		goto out;
+
 	ret = devm_snd_soc_register_card(&pdev->dev, card);
+	if (ret)
+		dev_err_probe(&pdev->dev, ret, "failed to register card\n");
+
+out:
 	of_node_put(platform_node);
 	return ret;
 }
@@ -238,5 +288,5 @@ static struct platform_driver cosmo_sound_driver = {
 };
 module_platform_driver(cosmo_sound_driver);
 
-MODULE_DESCRIPTION("Planet Cosmo Communicator sound card (MT6771 AFE + MT6358)");
+MODULE_DESCRIPTION("Planet Cosmo Communicator sound card (MT6771 AFE + MT6358 + AW8738)");
 MODULE_LICENSE("GPL");

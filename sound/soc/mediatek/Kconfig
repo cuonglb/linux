@@ -142,6 +142,8 @@ config SND_SOC_COSMO
 	tristate "Planet Cosmo sound card (MT6771 AFE + MT6358)"
 	depends on SND_SOC_MT8183
 	select SND_SOC_MT6358
+	select SND_SOC_AW8738
+	select SND_SOC_MT6358_ACCDET
 	help
 	  Sound card of the Planet Cosmo Communicator.
 
